@@ -278,6 +278,20 @@ pub fn reject_offer(state: &TransferState, transfer_id: &str) -> TransferResult 
 // TCP Transfer Protocol
 // ============================================================================
 
+/// Maximum size of a control message (Hello, HelloAck, FileOffer, Accept,
+/// Reject, Complete). These only carry short identifiers and names.
+pub const MAX_CONTROL_MESSAGE_SIZE: usize = 64 * 1024;
+
+/// Maximum size of a FileData message (base64-encoded project payload).
+pub const MAX_FILE_DATA_MESSAGE_SIZE: usize = 50 * 1024 * 1024;
+
+/// Maximum length (in bytes) of short string fields such as peer IDs,
+/// peer names, versions, transfer IDs and file types.
+const MAX_SHORT_FIELD_LEN: usize = 256;
+
+/// Maximum length (in bytes) of a file name or rejection reason.
+const MAX_LONG_FIELD_LEN: usize = 1024;
+
 /// Read a length-prefixed JSON message from a TCP stream
 ///
 /// Protocol: 4-byte big-endian length prefix followed by JSON bytes
@@ -288,22 +302,121 @@ pub fn reject_offer(state: &TransferState, transfer_id: &str) -> TransferResult 
 /// # Returns
 /// Deserialized TransferMessage
 pub fn read_message(stream: &mut TcpStream) -> Result<TransferMessage, String> {
+    read_message_limited(stream, MAX_FILE_DATA_MESSAGE_SIZE)
+}
+
+/// Read a length-prefixed JSON message with an explicit size limit, then
+/// validate its contents.
+///
+/// Data received over the LAN comes from an unauthenticated peer, so the
+/// length prefix is checked before allocating and every field is checked
+/// after parsing (see [`validate_message`]).
+///
+/// # Arguments
+/// * `reader` - Stream to read from
+/// * `max_len` - Maximum accepted message body size in bytes
+///
+/// # Returns
+/// Deserialized and validated TransferMessage
+pub fn read_message_limited<R: Read>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<TransferMessage, String> {
     let mut len_buf = [0u8; 4];
-    stream
+    reader
         .read_exact(&mut len_buf)
         .map_err(|e| format!("Failed to read message length: {}", e))?;
     let len = u32::from_be_bytes(len_buf) as usize;
 
-    if len > 50 * 1024 * 1024 {
+    if len > max_len {
         return Err(format!("Message too large: {} bytes", len));
     }
 
     let mut buf = vec![0u8; len];
-    stream
+    reader
         .read_exact(&mut buf)
         .map_err(|e| format!("Failed to read message body: {}", e))?;
 
-    serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse message: {}", e))
+    let msg: TransferMessage =
+        serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse message: {}", e))?;
+    validate_message(&msg)?;
+    Ok(msg)
+}
+
+fn check_field(name: &str, value: &str, max_len: usize) -> Result<(), String> {
+    if value.len() > max_len {
+        return Err(format!("Field '{}' is too long", name));
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!("Field '{}' contains control characters", name));
+    }
+    Ok(())
+}
+
+/// Validate a message received from a remote peer.
+///
+/// Rejects oversized fields, control characters in text fields, malformed
+/// SHA256 hashes, file sizes above the transfer limit, and FileData payloads
+/// that are not plausible base64.
+pub fn validate_message(msg: &TransferMessage) -> Result<(), String> {
+    match msg {
+        TransferMessage::Hello {
+            peer_id,
+            peer_name,
+            version,
+        }
+        | TransferMessage::HelloAck {
+            peer_id,
+            peer_name,
+            version,
+        } => {
+            check_field("peer_id", peer_id, MAX_SHORT_FIELD_LEN)?;
+            check_field("peer_name", peer_name, MAX_SHORT_FIELD_LEN)?;
+            check_field("version", version, MAX_SHORT_FIELD_LEN)?;
+        }
+        TransferMessage::FileOffer {
+            transfer_id,
+            file_name,
+            file_size,
+            file_type,
+            sha256,
+        } => {
+            check_field("transfer_id", transfer_id, MAX_SHORT_FIELD_LEN)?;
+            check_field("file_name", file_name, MAX_LONG_FIELD_LEN)?;
+            check_field("file_type", file_type, MAX_SHORT_FIELD_LEN)?;
+            if *file_size > MAX_FILE_DATA_MESSAGE_SIZE as u64 {
+                return Err(format!("File too large: {} bytes", file_size));
+            }
+            if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("Invalid SHA256 hash".to_string());
+            }
+        }
+        TransferMessage::Accept { transfer_id } => {
+            check_field("transfer_id", transfer_id, MAX_SHORT_FIELD_LEN)?;
+        }
+        TransferMessage::Reject {
+            transfer_id,
+            reason,
+        } => {
+            check_field("transfer_id", transfer_id, MAX_SHORT_FIELD_LEN)?;
+            if let Some(r) = reason {
+                check_field("reason", r, MAX_LONG_FIELD_LEN)?;
+            }
+        }
+        TransferMessage::FileData { transfer_id, data } => {
+            check_field("transfer_id", transfer_id, MAX_SHORT_FIELD_LEN)?;
+            if !data
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+            {
+                return Err("FileData is not valid base64".to_string());
+            }
+        }
+        TransferMessage::Complete { transfer_id, .. } => {
+            check_field("transfer_id", transfer_id, MAX_SHORT_FIELD_LEN)?;
+        }
+    }
+    Ok(())
 }
 
 /// Write a length-prefixed JSON message to a TCP stream
@@ -431,7 +544,7 @@ fn handle_incoming_connection(
     active_connections: &Arc<Mutex<HashMap<String, TcpStream>>>,
 ) -> Result<(), String> {
     // Step 1: Receive Hello
-    let hello = read_message(stream)?;
+    let hello = read_message_limited(stream, MAX_CONTROL_MESSAGE_SIZE)?;
     let (_remote_id, remote_name) = match &hello {
         TransferMessage::Hello {
             peer_id, peer_name, ..
@@ -450,7 +563,7 @@ fn handle_incoming_connection(
     )?;
 
     // Step 3: Receive FileOffer
-    let offer_msg = read_message(stream)?;
+    let offer_msg = read_message_limited(stream, MAX_CONTROL_MESSAGE_SIZE)?;
     let (transfer_id, file_name, file_size, file_type, sha256) = match &offer_msg {
         TransferMessage::FileOffer {
             transfer_id,
@@ -567,7 +680,7 @@ pub fn send_to_peer(
     }
 
     // Step 2: Wait for HelloAck
-    match read_message(&mut stream) {
+    match read_message_limited(&mut stream, MAX_CONTROL_MESSAGE_SIZE) {
         Ok(TransferMessage::HelloAck { .. }) => {}
         Ok(_) => {
             return TransferResult {
@@ -609,7 +722,7 @@ pub fn send_to_peer(
 
     // Step 4: Wait for Accept/Reject (with 5 min timeout)
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(300)));
-    let response = match read_message(&mut stream) {
+    let response = match read_message_limited(&mut stream, MAX_CONTROL_MESSAGE_SIZE) {
         Ok(msg) => msg,
         Err(e) => {
             return TransferResult {
@@ -661,7 +774,7 @@ pub fn send_to_peer(
     }
 
     // Step 6: Wait for Complete
-    match read_message(&mut stream) {
+    match read_message_limited(&mut stream, MAX_CONTROL_MESSAGE_SIZE) {
         Ok(TransferMessage::Complete { success, .. }) => {
             if success {
                 TransferResult {
@@ -735,7 +848,7 @@ pub fn complete_accepted_transfer(
     )?;
 
     // Receive FileData
-    let file_data = match read_message(&mut stream) {
+    let file_data = match read_message_limited(&mut stream, MAX_FILE_DATA_MESSAGE_SIZE) {
         Ok(TransferMessage::FileData { data, .. }) => data,
         Ok(_) => return Err("Unexpected message (expected FileData)".to_string()),
         Err(e) => return Err(format!("Failed to receive file data: {}", e)),
@@ -1055,5 +1168,123 @@ mod tests {
         assert!(json.contains("\"fileSize\":512"));
         assert!(json.contains("\"status\":\"pending\""));
         assert!(!json.contains("\"data\""));
+    }
+
+    // ------------------------------------------------------------------
+    // Message size limits and validation
+    // ------------------------------------------------------------------
+
+    fn frame(msg_json: &[u8]) -> Vec<u8> {
+        let mut out = (msg_json.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(msg_json);
+        out
+    }
+
+    fn valid_hash() -> String {
+        compute_sha256(b"hello")
+    }
+
+    #[test]
+    fn test_read_message_limited_accepts_valid_message() {
+        let msg = TransferMessage::Hello {
+            peer_id: "id-1".to_string(),
+            peer_name: "Peer".to_string(),
+            version: "3.0.0".to_string(),
+        };
+        let bytes = frame(&serde_json::to_vec(&msg).unwrap());
+        let mut cursor = std::io::Cursor::new(bytes);
+        let parsed = read_message_limited(&mut cursor, MAX_CONTROL_MESSAGE_SIZE).unwrap();
+        assert!(matches!(parsed, TransferMessage::Hello { .. }));
+    }
+
+    #[test]
+    fn test_read_message_limited_rejects_oversized_length_before_reading_body() {
+        // Only the length prefix is present: the limit must be enforced
+        // before any body allocation or read.
+        let len = (MAX_CONTROL_MESSAGE_SIZE as u32 + 1).to_be_bytes();
+        let mut cursor = std::io::Cursor::new(len.to_vec());
+        let err = read_message_limited(&mut cursor, MAX_CONTROL_MESSAGE_SIZE).unwrap_err();
+        assert!(err.contains("Message too large"));
+    }
+
+    #[test]
+    fn test_read_message_limited_rejects_invalid_json() {
+        let bytes = frame(b"{\"type\":\"unknown\"}");
+        let mut cursor = std::io::Cursor::new(bytes);
+        let err = read_message_limited(&mut cursor, MAX_CONTROL_MESSAGE_SIZE).unwrap_err();
+        assert!(err.contains("Failed to parse message"));
+    }
+
+    #[test]
+    fn test_validate_message_rejects_long_peer_name() {
+        let msg = TransferMessage::Hello {
+            peer_id: "id".to_string(),
+            peer_name: "a".repeat(MAX_SHORT_FIELD_LEN + 1),
+            version: "3.0.0".to_string(),
+        };
+        assert!(validate_message(&msg).is_err());
+    }
+
+    #[test]
+    fn test_validate_message_rejects_control_characters() {
+        let msg = TransferMessage::FileOffer {
+            transfer_id: "t1".to_string(),
+            file_name: "evil\nname.promps".to_string(),
+            file_size: 5,
+            file_type: "project".to_string(),
+            sha256: valid_hash(),
+        };
+        assert!(validate_message(&msg).is_err());
+    }
+
+    #[test]
+    fn test_validate_message_accepts_valid_file_offer() {
+        let msg = TransferMessage::FileOffer {
+            transfer_id: "t1".to_string(),
+            file_name: "プロジェクト.promps".to_string(),
+            file_size: 5,
+            file_type: "project".to_string(),
+            sha256: valid_hash(),
+        };
+        assert!(validate_message(&msg).is_ok());
+    }
+
+    #[test]
+    fn test_validate_message_rejects_bad_sha256() {
+        let msg = TransferMessage::FileOffer {
+            transfer_id: "t1".to_string(),
+            file_name: "a.promps".to_string(),
+            file_size: 5,
+            file_type: "project".to_string(),
+            sha256: "zz".to_string(),
+        };
+        assert!(validate_message(&msg).is_err());
+    }
+
+    #[test]
+    fn test_validate_message_rejects_oversized_file_size() {
+        let msg = TransferMessage::FileOffer {
+            transfer_id: "t1".to_string(),
+            file_name: "a.promps".to_string(),
+            file_size: MAX_FILE_DATA_MESSAGE_SIZE as u64 + 1,
+            file_type: "project".to_string(),
+            sha256: valid_hash(),
+        };
+        assert!(validate_message(&msg).is_err());
+    }
+
+    #[test]
+    fn test_validate_message_file_data_base64() {
+        let ok = TransferMessage::FileData {
+            transfer_id: "t1".to_string(),
+            data: "aGVsbG8=".to_string(),
+        };
+        assert!(validate_message(&ok).is_ok());
+
+        let bad = TransferMessage::FileData {
+            transfer_id: "t1".to_string(),
+            data: "not base64!".to_string(),
+        };
+        assert!(validate_message(&bad).is_err());
     }
 }
